@@ -168,9 +168,10 @@ export const CONFIG = {
     cornerMargin: 0.25,
     /** Ceiling on the geometric corner estimate; the occupancy probe refines it. */
     maxCornerClearance: 14,
-    minUsable: 5,
-    minFrontage: 4,
-    minDepth: 9,
+    minUsable: 6,
+    minFrontage: 6,
+    /** Shallowest footprint the catalog admits; see MIN_AREA / MAX_ASPECT there. */
+    minDepth: 6,
     /** Depth a new road should be able to offer before it is worth paving. */
     goodDepth: 16,
     maxDepth: 26,

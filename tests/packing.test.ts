@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { MODULE, ZONE_GAP, type Zone } from '../src/config';
-import { CATALOG, typesFor, sameFrontageShallower } from '../src/buildings/catalog';
+import { CATALOG, MAX_ASPECT, MIN_AREA, typesFor, sameFrontageShallower } from '../src/buildings/catalog';
 import { packFrontage, packedSpan } from '../src/buildings/packing';
 import { Rng } from '../src/core/rng';
 
@@ -13,6 +13,23 @@ describe('catalog', () => {
       expect(t.modules).toBe(t.frontage / MODULE);
       expect(t.slotModules).toBe((t.frontage + ZONE_GAP[t.zone]) / MODULE);
     }
+  });
+
+  it('never spells a footprint no model could carry', () => {
+    // The whole point of the fixed set: every entry has to be a shape an
+    // off-the-shelf mesh can be assigned to, at any depth on its ladder.
+    for (const t of CATALOG) {
+      const aspect = Math.max(t.frontage, t.depth) / Math.min(t.frontage, t.depth);
+      expect(aspect).toBeLessThanOrEqual(MAX_ASPECT + 1e-9);
+      expect(t.frontage * t.depth).toBeGreaterThanOrEqual(MIN_AREA - 1e-9);
+    }
+  });
+
+  it('spans every width the packer can be left with', () => {
+    // The packer works in whole modules, so a remainder it cannot spell stays
+    // bare ground. Frontages of 6, 8 and 10 cover every even width from 6 up.
+    const widths = new Set(CATALOG.filter((t) => t.level <= 1).map((t) => t.frontage));
+    for (const w of [6, 8, 10]) expect(widths.has(w)).toBe(true);
   });
 
   it('gates types by town level', () => {

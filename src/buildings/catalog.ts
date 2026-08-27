@@ -10,6 +10,10 @@ import { MODULE, ZONE_GAP, type Zone } from '../config';
  * its first frontage is packed — and a catalog that ties depth to frontage caps
  * how much of a block can ever be used. `modelId` is the handle a future 3D
  * pass would use to look up an off-the-shelf mesh.
+ *
+ * The ladders are not hand-written: their ends are derived from MAX_ASPECT and
+ * MIN_AREA, so no combination of frontage and depth that a real model could not
+ * carry can be spelled at all. See `ladder`.
  */
 export interface BuildingType {
   id: number;
@@ -40,8 +44,12 @@ interface Family {
   zone: Zone;
   level: number;
   frontage: number;
-  /** Shallowest variant. */
-  minDepth: number;
+  /**
+   * Optional floor on the ladder, for families whose character demands depth
+   * (a factory has no shallow version). Clamped into the legal window — it can
+   * shorten a ladder from below, never extend it past the shape rules.
+   */
+  minDepth?: number;
   weight: number;
 }
 
@@ -53,10 +61,38 @@ interface Family {
 const DEPTH_STEP = 2;
 const MAX_MODEL_DEPTH = 26;
 
-function ladder(minDepth: number): number[] {
+/**
+ * How far from square a footprint may get.
+ *
+ * A depth ladder unbounded by frontage produces slabs — 4 m of street frontage
+ * carried 26 m back — and no off-the-shelf mesh survives being stretched to
+ * that. Capping the ratio is what keeps every entry a shape a real model can be
+ * assigned to, at the cost of the deepest lots going partly unused behind
+ * narrow frontages.
+ */
+export const MAX_ASPECT = 2;
+
+/** Smallest footprint worth calling a building rather than a shed. */
+export const MIN_AREA = 48;
+
+const ceilStep = (d: number): number => Math.ceil(d / DEPTH_STEP - 1e-9) * DEPTH_STEP;
+
+/**
+ * The depths a given frontage may legally take, shallowest first.
+ *
+ * Both ends come from the shape rules: no deeper than MAX_ASPECT times the
+ * frontage (and never past what a mesh is modelled for), no shallower than
+ * either the same ratio the other way round or the minimum area. Those two
+ * lower bounds cross over at sqrt(MIN_AREA * MAX_ASPECT) ≈ 10 m — area binds
+ * below it, the ratio above.
+ */
+function ladder(frontage: number, floor = 0): number[] {
+  const lo = ceilStep(Math.max(frontage / MAX_ASPECT, MIN_AREA / frontage, floor));
+  const hi = Math.min(MAX_MODEL_DEPTH, frontage * MAX_ASPECT);
+  if (lo > hi) throw new Error(`${frontage} m frontage admits no legal depth`);
   const out: number[] = [];
-  for (let d = minDepth; d < MAX_MODEL_DEPTH; d += DEPTH_STEP) out.push(d);
-  out.push(MAX_MODEL_DEPTH);
+  for (let d = lo; d < hi; d += DEPTH_STEP) out.push(d);
+  out.push(hi);
   return out;
 }
 
@@ -67,31 +103,34 @@ const DENSITY: Record<Zone, Record<number, number>> = {
   ind: { 1: 0.05, 2: 0.06, 3: 0.07, 4: 0.09, 5: 0.1 },
 };
 
+/**
+ * The 6 m families are the smallest the shape rules admit, and they earn their
+ * place: a street grid always leaves awkward leftovers — the sliver beside a
+ * corner, the stub at the end of a run — and without something small enough to
+ * fit them they stay bare ground forever. Frontages of 6, 8 and 10 between them
+ * span every even width from 6 m up, so the packer is never left holding a
+ * remainder it cannot spell.
+ */
 const FAMILIES: Family[] = [
   // --- residential: terraces and houses, then apartment blocks ---
-  // The 4 m annexes exist to fill the awkward leftovers a street grid always
-  // produces — the sliver beside a corner, the stub at the end of a run. Without
-  // something small enough to fit them they stay bare ground forever.
-  { key: 'res_annex', zone: 'res', level: 1, frontage: 4, minDepth: 6, weight: 0.5 },
-  { key: 'res_row', zone: 'res', level: 1, frontage: 6, minDepth: 7, weight: 0.9 },
-  { key: 'res_house', zone: 'res', level: 1, frontage: 8, minDepth: 10, weight: 1.4 },
-  { key: 'res_villa', zone: 'res', level: 1, frontage: 10, minDepth: 11, weight: 1.2 },
-  { key: 'res_terrace', zone: 'res', level: 2, frontage: 12, minDepth: 12, weight: 1.1 },
-  { key: 'res_apt', zone: 'res', level: 2, frontage: 16, minDepth: 14, weight: 1.0 },
-  { key: 'res_block', zone: 'res', level: 3, frontage: 20, minDepth: 16, weight: 0.9 },
-  { key: 'res_court', zone: 'res', level: 4, frontage: 24, minDepth: 18, weight: 0.7 },
-  { key: 'res_tower', zone: 'res', level: 5, frontage: 28, minDepth: 20, weight: 0.5 },
+  { key: 'res_row', zone: 'res', level: 1, frontage: 6, weight: 0.7 },
+  { key: 'res_house', zone: 'res', level: 1, frontage: 8, weight: 1.4 },
+  { key: 'res_villa', zone: 'res', level: 1, frontage: 10, weight: 1.2 },
+  { key: 'res_terrace', zone: 'res', level: 2, frontage: 12, weight: 1.1 },
+  { key: 'res_apt', zone: 'res', level: 2, frontage: 16, weight: 1.0 },
+  { key: 'res_block', zone: 'res', level: 3, frontage: 20, weight: 0.9 },
+  { key: 'res_court', zone: 'res', level: 4, frontage: 24, weight: 0.7 },
+  { key: 'res_tower', zone: 'res', level: 5, frontage: 28, weight: 0.5 },
 
   // --- commercial: terraced (zero gap), so the core reads as a solid wall ---
-  { key: 'com_stall', zone: 'com', level: 1, frontage: 4, minDepth: 6, weight: 0.5 },
-  { key: 'com_kiosk', zone: 'com', level: 1, frontage: 6, minDepth: 8, weight: 0.9 },
-  { key: 'com_shop', zone: 'com', level: 1, frontage: 8, minDepth: 11, weight: 1.3 },
-  { key: 'com_store', zone: 'com', level: 1, frontage: 10, minDepth: 12, weight: 1.1 },
-  { key: 'com_hall', zone: 'com', level: 2, frontage: 12, minDepth: 13, weight: 1.1 },
-  { key: 'com_block', zone: 'com', level: 2, frontage: 16, minDepth: 15, weight: 1.0 },
-  { key: 'com_office', zone: 'com', level: 3, frontage: 20, minDepth: 17, weight: 0.9 },
-  { key: 'com_mall', zone: 'com', level: 4, frontage: 26, minDepth: 19, weight: 0.7 },
-  { key: 'com_tower', zone: 'com', level: 5, frontage: 32, minDepth: 22, weight: 0.5 },
+  { key: 'com_kiosk', zone: 'com', level: 1, frontage: 6, weight: 0.7 },
+  { key: 'com_shop', zone: 'com', level: 1, frontage: 8, weight: 1.3 },
+  { key: 'com_store', zone: 'com', level: 1, frontage: 10, weight: 1.1 },
+  { key: 'com_hall', zone: 'com', level: 2, frontage: 12, weight: 1.1 },
+  { key: 'com_block', zone: 'com', level: 2, frontage: 16, weight: 1.0 },
+  { key: 'com_office', zone: 'com', level: 3, frontage: 20, weight: 0.9 },
+  { key: 'com_mall', zone: 'com', level: 4, frontage: 26, weight: 0.7 },
+  { key: 'com_tower', zone: 'com', level: 5, frontage: 32, weight: 0.5 },
 
   // --- industrial: sparse, deep, generous spacing ---
   { key: 'ind_workshop', zone: 'ind', level: 1, frontage: 10, minDepth: 14, weight: 1.2 },
@@ -106,7 +145,7 @@ function build(): BuildingType[] {
     if (f.frontage % MODULE !== 0) throw new Error(`${f.key}: frontage must be a multiple of ${MODULE}`);
     const gap = ZONE_GAP[f.zone];
     if (gap % MODULE !== 0) throw new Error(`${f.zone}: gap must be a multiple of ${MODULE}`);
-    for (const depth of ladder(f.minDepth)) {
+    for (const depth of ladder(f.frontage, f.minDepth)) {
       const capacity = Math.max(1, Math.round(f.frontage * depth * DENSITY[f.zone][f.level]));
       out.push({
         id: out.length,
@@ -125,10 +164,19 @@ function build(): BuildingType[] {
       });
     }
   }
+  // Check the shape rules on the result rather than trusting the generator:
+  // the family table is edited by hand, and a footprint no mesh can carry
+  // should fail at load, not turn up in the middle of a town.
+  for (const t of out) {
+    const aspect = Math.max(t.frontage, t.depth) / Math.min(t.frontage, t.depth);
+    if (aspect > MAX_ASPECT + 1e-9) throw new Error(`${t.key}: aspect ${aspect.toFixed(2)} exceeds ${MAX_ASPECT}`);
+    if (t.frontage * t.depth < MIN_AREA - 1e-9) throw new Error(`${t.key}: ${t.frontage * t.depth} m² below ${MIN_AREA}`);
+  }
   return out;
 }
 
 export const CATALOG: readonly BuildingType[] = build();
+
 
 const byId = new Map(CATALOG.map((t) => [t.id, t]));
 export function typeById(id: number): BuildingType {
