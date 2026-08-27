@@ -268,6 +268,14 @@ export const CONFIG = {
     minScore: 0.05,
   },
 
+  metrics: {
+    /** How far a pocket of empty land may look for a road, in each of eight
+     *  directions, before it counts as open country rather than a hole the town
+     *  has grown around. All eight must find one — seven lets the frontier in,
+     *  and the frontier is most of the empty land in a growing town. */
+    voidEnclosureReach: 240,
+  },
+
   render: {
     minZoom: 0.12,
     maxZoom: 6,
