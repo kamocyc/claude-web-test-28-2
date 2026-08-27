@@ -221,6 +221,7 @@ export function densifyBlock(world: World, b: Block): boolean {
     cls: 'lane',
     generation: 0,
     kind: b.longAxis > cfg.spineRatio * b.shortAxis ? 'spine' : 'cul',
+    infill: true,
     attempts: 0,
   });
 

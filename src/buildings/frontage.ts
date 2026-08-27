@@ -13,37 +13,51 @@ export function sideNormal(dir: Vec2, side: -1 | 1): Vec2 {
 /**
  * How far back from a junction buildings on this side must start.
  *
- * The `/ sin(angle)` term is what actually prevents corner buildings poking into
- * the crossing street: at 90 degrees you need exactly the other road's half
- * width, at 45 degrees you need 1.41x that. Without it, every non-square
- * junction either overlaps or is papered over with a constant that leaves
- * visible holes at the square ones.
+ * Take our frontage line, offset `hSelf` from our own centreline, and ask where
+ * it first clears the crossing road's corridor of half width `hOther`. With the
+ * crossing road at angle `a` to ours that is
+ *
+ *     t >= (hOther + hSelf * cos a) / sin a
+ *
+ * The `hSelf * cos a` term is not a refinement, it is what makes the formula
+ * behave at the extremes. At a right angle it vanishes and the answer is just
+ * the crossing road's half width. At `a -> pi` — an edge continuing dead
+ * straight through a split node, which is most nodes in this network — it goes
+ * negative and cancels the blow-up from `sin a -> 0`, giving the correct answer
+ * of zero. Dropping it charges every straight-through split a ~25 m dead zone on
+ * both sides, which is land right at the kerb that can never be built on.
+ *
+ * This is only a cheap geometric estimate: the packer probes the collision index
+ * for what is genuinely free, and every placement is checked exactly. So it is
+ * far better to under-estimate here than to over-reserve.
  */
 export function cornerClearance(world: World, edgeId: number, nodeId: number, side: -1 | 1): number {
   const roads = world.roads;
   const e = roads.edge(edgeId);
   const n = roads.node(nodeId);
+  const hSelf = corridorHalfWidth(e.cls);
   let best = ROAD_CLASSES[e.cls].cornerRadius;
   const myAngle = roads.angleAt(nodeId, edgeId);
   // Which rotational direction from this edge points to the side we build on.
   const wantPositive = nodeId === e.a ? side === -1 : side === 1;
+  const cap = hSelf * 2 + CONFIG.lot.maxCornerClearance;
 
   for (const other of n.edges) {
     if (other === edgeId) continue;
-    const oa = roads.angleAt(nodeId, other);
-    let rel = (oa - myAngle) % (Math.PI * 2);
+    let rel = (roads.angleAt(nodeId, other) - myAngle) % (Math.PI * 2);
     if (rel > Math.PI) rel -= Math.PI * 2;
     if (rel < -Math.PI) rel += Math.PI * 2;
     if (rel > 0 !== wantPositive) continue;
     const ang = Math.abs(rel);
-    const oc = ROAD_CLASSES[roads.edge(other).cls];
-    const need = (oc.roadWidth / 2 + oc.sidewalk) / Math.max(Math.sin(ang), 0.25) + oc.cornerRadius;
+    const hOther = corridorHalfWidth(roads.edge(other).cls);
+    const num = hOther + hSelf * Math.cos(ang);
+    if (num <= 0) continue;
+    // Deliberately under-reserve: the packer probes what is genuinely free and
+    // every placement is checked exactly, so a corner estimate that is a little
+    // too small costs nothing, while one that is too large is dead ground.
+    const need = Math.min(cap, num / Math.max(Math.sin(ang), 0.2)) * 0.5 + ROAD_CLASSES[e.cls].cornerRadius;
     if (need > best) best = need;
   }
-  // Reserve room for a branch that does not exist yet. Without this the first
-  // buildings on a street wall the junction shut, and the network can never
-  // close a loop there — which is exactly what turns a grid into a dead tree.
-  if (n.edges.length < 4) best = Math.max(best, corridorHalfWidth('street'));
   if (n.isBridgeEnd) best = Math.max(best, CONFIG.bridge.apron);
   return best + CONFIG.lot.cornerMargin;
 }
@@ -65,9 +79,8 @@ export function buildStrip(world: World, edgeId: number, side: -1 | 1): Omit<Lot
   if (len < 1e-6) return null;
   const dir = { x: (pb.x - pa.x) / len, y: (pb.y - pa.y) / len };
   const normal = sideNormal(dir, side);
-  // Clear of the corridor by the road clearance, or every placement would be
-  // rejected for touching the carriageway it is supposed to front.
-  const off = corridorHalfWidth(e.cls) + CONFIG.road.buildingClearance + 0.2;
+  // Buildings front directly onto the pavement.
+  const off = corridorHalfWidth(e.cls) + CONFIG.road.buildingClearance;
 
   const a: Vec2 = { x: pa.x + normal.x * off, y: pa.y + normal.y * off };
   const b: Vec2 = { x: pb.x + normal.x * off, y: pb.y + normal.y * off };
@@ -124,6 +137,7 @@ export function buildStrip(world: World, edgeId: number, side: -1 | 1): Omit<Lot
     buildings: [],
     packedAtLevel: -1,
     packAttempts: 0,
+    hasRoom: true,
     readyAt: world.tick + CONFIG.sim.stripHold,
     suppressed: false,
   };
@@ -132,11 +146,27 @@ export function buildStrip(world: World, edgeId: number, side: -1 | 1): Omit<Lot
 /**
  * How deep a lot at this station may be, limited by whatever already stands
  * behind it, the water, the map edge and the ground itself.
+ *
+ * When the first thing behind a frontage is another *road* rather than a
+ * building, the land in between is not ours alone — the frontage on the far
+ * side of the block needs it too. Taking all of it means whichever side
+ * develops first swallows the block and the other side is left with nothing to
+ * build on, which is how half the strips in a town end up empty.
  */
 export function probeDepth(world: World, front: Vec2, normal: Vec2): number {
   const { depthProbe } = CONFIG.lot;
   const step = 2;
-  let limit = world.occ.raycastFree(front, normal, depthProbe, step, OccMask.All);
+  const toBuilding = world.occ.raycastFree(front, normal, depthProbe, step, OccMask.Building);
+  const toRoad = world.occ.raycastFree(front, normal, depthProbe, step, OccMask.Road | OccMask.Bridge);
+  // Share the block with the far frontage only while it is still open ground —
+  // and only when there is enough of it to share. In a block too thin for two
+  // rows, splitting it leaves neither side able to build, so the first frontage
+  // to develop takes it.
+  let limit = toBuilding;
+  if (toRoad < toBuilding) {
+    const span = Math.max(0, toRoad - 1);
+    limit = span >= CONFIG.lot.minDepth * 2 ? span / 2 : span;
+  }
   for (let d = step; d <= limit; d += step) {
     const p = { x: front.x + normal.x * d, y: front.y + normal.y * d };
     if (!world.inBounds(p.x, p.y, 8)) return d - step;

@@ -8,8 +8,13 @@ import type { World } from '../world/world';
  * A convex hull over the whole town is the wrong denominator: it swallows the
  * river, the unbuildable slopes and the sparse fringe, so a perfectly packed
  * town still scores badly. What matters is the land the town has actually laid
- * out — everything within reach of one of its streets — and how much of that is
- * put to use.
+ * out and how much of that is put to use.
+ *
+ * "Laid out" means within `reach` of a street. The default is one lot depth
+ * (`lot.maxDepth`) — the land a street can actually serve, since nothing deeper
+ * than that will ever front onto it. Buildings and roads beyond `reach` are not
+ * counted in either the numerator or the denominator, so a deeper catalog
+ * cannot inflate the score.
  */
 export interface Coverage {
   used: number;
@@ -19,8 +24,8 @@ export interface Coverage {
   roadShare: number;
 }
 
-export function coverage(world: World, cellSize = 10): Coverage {
-  const reach = CONFIG.lot.maxDepth + 6;
+export function coverage(world: World, cellSize = 10, reachOverride?: number): Coverage {
+  const reach = reachOverride ?? CONFIG.lot.maxDepth;
   let minX = Infinity;
   let minY = Infinity;
   let maxX = -Infinity;

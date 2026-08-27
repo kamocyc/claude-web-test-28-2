@@ -33,10 +33,13 @@ describe.each(SEEDS)('a town grown from seed %i', (seed) => {
   });
 
   it('fills the land it has laid out', () => {
-    // The direct reading of "as gap-free as possible".
+    // The direct reading of "as gap-free as possible": of the land within one
+    // lot depth of a street, how much is building or road.
     const c = coverage(world);
-    expect(c.ratio).toBeGreaterThan(0.42);
-    expect(c.buildingShare).toBeGreaterThan(0.16);
+    expect(c.ratio).toBeGreaterThan(0.75);
+    expect(c.buildingShare).toBeGreaterThan(0.52);
+    // ...and the town must stay walkable rather than paving its way to a score.
+    expect(c.roadShare).toBeLessThan(0.3);
   });
 
   it('leaves no strip with a large unclaimed run it could have filled', () => {

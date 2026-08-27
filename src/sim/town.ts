@@ -1,11 +1,10 @@
 import { CONFIG } from '../config';
 import { rngFor } from '../core/rng';
-import { typeById } from '../buildings/catalog';
 import { zoneAt } from '../buildings/zoning';
-import { freeIntervals, packStrip, refreshStrip } from '../buildings/place';
+import { packStrip, refreshStrip } from '../buildings/place';
 import { densifyBlock, extractBlocks, scoreBlock, type Block } from '../roads/blocks';
 import { growStep, seedConnections, seedFrontier, seedSprouts, seedTown } from '../roads/growth';
-import { runRedevelopment } from './redevelop';
+import { runDeepening, runRedevelopment } from './redevelop';
 import { refreshCoverage, updateStats } from './metrics';
 import type { World } from '../world/world';
 
@@ -40,6 +39,7 @@ export class Simulation {
 
     if (w.tick % CONFIG.sim.rezoneEvery === 0) this.rezone();
     if (w.tick % CONFIG.sim.densifyEvery === 0) this.densify();
+    if (w.tick % CONFIG.sim.deepenEvery === 0) runDeepening(w);
     if (w.tick % CONFIG.sim.redevelopEvery === 0) runRedevelopment(w);
 
     this.updatePopulation();
@@ -103,7 +103,7 @@ export class Simulation {
     if (w.buildings.size >= CONFIG.sim.maxBuildings) return;
     let budget = CONFIG.sim.buildBudget;
     let guard = 0;
-    while (budget > 0 && w.pendingStrips.length > 0 && guard++ < 60) {
+    while (budget > 0 && w.pendingStrips.length > 0 && guard++ < CONFIG.sim.maxStripsPerTick) {
       const id = w.pendingStrips[0];
       const strip = w.strips.get(id);
       if (strip === undefined) {
@@ -121,14 +121,14 @@ export class Simulation {
       budget -= built;
       if (built > 0) {
         strip.packAttempts = 0;
-        if (freeIntervals(w, strip).length === 0) w.pendingStrips.shift();
+        if (!strip.hasRoom) w.pendingStrips.shift();
         continue;
       }
       // Nothing went up. Give the strip a few more chances later — the land
       // behind it may free up — then stop retrying it.
       strip.packAttempts++;
       w.pendingStrips.shift();
-      if (strip.packAttempts < CONFIG.sim.maxPackAttempts && freeIntervals(w, strip).length > 0) {
+      if (strip.packAttempts < CONFIG.sim.maxPackAttempts && strip.hasRoom) {
         w.pendingStrips.push(id);
       }
     }
@@ -141,6 +141,13 @@ export class Simulation {
     for (const s of w.strips.values()) {
       const mid = { x: (s.a.x + s.b.x) / 2, y: (s.a.y + s.b.y) / 2 };
       s.zone = zoneAt(mid, t.center, t.radius, w.seed, w.river.distanceToWater(mid.x, mid.y));
+      // The land behind a frontage keeps changing — a neighbour is demolished, a
+      // block finally closes — so "gave up" is only ever provisional. Any strip
+      // that still has room gets a fresh set of tries.
+      if (s.packAttempts >= CONFIG.sim.maxPackAttempts && s.hasRoom) {
+        s.packAttempts = 0;
+        w.pendingStrips.push(s.id);
+      }
     }
   }
 
@@ -210,18 +217,10 @@ export class Simulation {
 
   private updatePopulation(): void {
     const w = this.world;
-    let pop = 0;
-    let jobs = 0;
-    const byZone = { res: 0, com: 0, ind: 0 };
-    for (const b of w.buildings.values()) {
-      const t = typeById(b.typeId);
-      if (t.zone === 'res') pop += t.capacity;
-      else jobs += t.capacity;
-      byZone[t.zone]++;
-    }
+    const pop = w.population;
+    const jobs = w.jobs;
     w.town.population = pop;
     w.town.jobs = jobs;
-    w.stats.byZone = byZone;
 
     // Demand chases the housing/jobs balance, which keeps zones from running away.
     const ratio = jobs === 0 ? 2 : pop / Math.max(jobs * 2.2, 1);

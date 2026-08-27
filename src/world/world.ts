@@ -13,6 +13,8 @@ export interface Building {
   typeId: number;
   zone: Zone;
   level: number;
+  /** Residents or jobs; cached from the type so totals stay incremental. */
+  capacity: number;
   box: OBB;
   /** Angle of the outward normal: which way the building faces away from its road. */
   facing: number;
@@ -55,6 +57,8 @@ export interface LotStrip {
   packedAtLevel: number;
   /** Consecutive packing passes that produced nothing; caps futile retries. */
   packAttempts: number;
+  /** Set by the last packing pass: was there still developable frontage left? */
+  hasRoom: boolean;
   /** Earliest tick this frontage may be built on. */
   readyAt: number;
   /** True when the strip cannot hold buildings at all (bridge deck, too short). */
@@ -70,6 +74,9 @@ export interface RoadProposal {
   cls: RoadClassId;
   generation: number;
   kind: 'seed' | 'continue' | 'branch' | 'spine' | 'cul';
+  /** Infill: cutting into land the town already occupies, so a small, budgeted
+   *  number of mature buildings may be taken for it. Outward growth never may. */
+  infill?: boolean;
   attempts: number;
 }
 
@@ -229,17 +236,30 @@ export class World {
 
   // ------------------------------------------------------------ buildings
 
+  /** Running totals, kept incrementally: a full scan every tick is O(town). */
+  population = 0;
+  jobs = 0;
+
   addBuilding(b: Omit<Building, 'id'>): Building {
     const built: Building = { ...b, id: this.nextBuildingId++ };
     this.buildings.set(built.id, built);
     this.occ.insert(OccKind.Building, built.id, built.box, 0);
     this.stats.built++;
+    this.account(built, 1);
     return built;
+  }
+
+  private account(b: Building, sign: number): void {
+    const cap = b.capacity * sign;
+    if (b.zone === 'res') this.population += cap;
+    else this.jobs += cap;
+    this.stats.byZone[b.zone] += sign;
   }
 
   removeBuilding(id: number): void {
     const b = this.buildings.get(id);
     if (b === undefined) return;
+    this.account(b, -1);
     this.occ.remove(OccKind.Building, id);
     const s = this.strips.get(b.stripId);
     if (s !== undefined) {

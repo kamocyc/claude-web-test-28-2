@@ -37,7 +37,7 @@ export const ROAD_CLASSES: Record<RoadClassId, RoadClass> = {
     minSegLength: 34,
     nominalSegLength: 112,
     maxBridgeSpan: 140,
-    cornerRadius: 3,
+    cornerRadius: 0,
     promotesTo: null,
     demotesTo: 'street',
   },
@@ -49,7 +49,7 @@ export const ROAD_CLASSES: Record<RoadClassId, RoadClass> = {
     minSegLength: 28,
     nominalSegLength: 90,
     maxBridgeSpan: 90,
-    cornerRadius: 1.5,
+    cornerRadius: 0,
     promotesTo: 'avenue',
     demotesTo: 'lane',
   },
@@ -61,7 +61,7 @@ export const ROAD_CLASSES: Record<RoadClassId, RoadClass> = {
     minSegLength: 20,
     nominalSegLength: 58,
     maxBridgeSpan: 0,
-    cornerRadius: 1,
+    cornerRadius: 0,
     promotesTo: 'street',
     demotesTo: null,
   },
@@ -73,8 +73,16 @@ export function corridorHalfWidth(cls: RoadClassId): number {
   return c.roadWidth / 2 + c.sidewalk;
 }
 
-/** Gap left between neighbouring buildings, by zone. Commercial is terraced. */
-export const ZONE_GAP: Record<Zone, number> = { com: 0, res: 2, ind: 4 };
+/**
+ * Gap left between neighbouring buildings, by zone. Must be a multiple of
+ * MODULE so slot widths stay integral.
+ *
+ * Housing is terraced. A 2 m gap threw away a sixth of every residential
+ * street's frontage — the largest deliberate source of empty land in the town —
+ * and the collision system was built so that neighbours sharing a wall is legal
+ * rather than a near miss, so there is no reason to pay for it.
+ */
+export const ZONE_GAP: Record<Zone, number> = { com: 0, res: 0, ind: 2 };
 
 export const CONFIG = {
   world: {
@@ -93,9 +101,9 @@ export const CONFIG = {
     amplitude: 62,
     detailAmplitude: 11,
     /** Ground steeper than this cannot hold a building even after levelling. */
-    maxBuildSlope: 0.26,
+    maxBuildSlope: 0.32,
     /** Height spread across a footprint that levelling may absorb. */
-    maxPadCut: 2.4,
+    maxPadCut: 3.6,
     /** Deviation of the ground from a road's straight ramp that cut/fill may absorb. */
     maxRoadCutFill: 2.6,
     /** Roads may exceed their class grade by this factor before being rejected. */
@@ -136,13 +144,17 @@ export const CONFIG = {
     minJunctionAngle: deg(48),
     minNodeSpacing: 11,
     /** Two roads may not run alongside each other closer than this without meeting. */
-    minParallelSpacing: 16,
+    minParallelSpacing: 26,
     /** Roads closer to parallel than this count as "alongside". */
     parallelAngle: deg(24),
     /** An edge may not be split this close to either end. */
     splitMargin: 0.14,
-    /** Clearance kept between a carriageway corridor and any building. */
-    buildingClearance: 0.3,
+    /** Clearance between a carriageway corridor and a building.
+     *  Zero: a building fronting directly onto the pavement is what a dense
+     *  street looks like, and the exact box test already treats a shared edge as
+     *  touching rather than overlapping. A nominal margin here is multiplied by
+     *  every metre of kerb in the town and shows up as a visible dead ribbon. */
+    buildingClearance: 0,
     /** Extra dilation used when writing roads into the broad phase. */
     occPad: 0.5,
     /** Buildings a single road may displace when closing a loop or cutting an alley. */
@@ -153,10 +165,14 @@ export const CONFIG = {
 
   lot: {
     /** Extra clearance at every junction beyond the geometric requirement. */
-    cornerMargin: 0.5,
-    minUsable: 10,
-    minFrontage: 6,
+    cornerMargin: 0.25,
+    /** Ceiling on the geometric corner estimate; the occupancy probe refines it. */
+    maxCornerClearance: 14,
+    minUsable: 5,
+    minFrontage: 4,
     minDepth: 9,
+    /** Depth a new road should be able to offer before it is worth paving. */
+    goodDepth: 16,
     maxDepth: 26,
     /** How far behind the frontage line the depth probe reaches. */
     depthProbe: 36,
@@ -186,6 +202,10 @@ export const CONFIG = {
     roadBudget: 3,
     /** Frontage strips packed per tick. */
     lotBudget: 2,
+    /** Strips examined per tick. Scanning a frontage is not cheap, and once the
+     *  town is full most strips have nothing to offer; without this the queue
+     *  churns through hundreds of them every tick for nothing. */
+    maxStripsPerTick: 6,
     /** Buildings raised per tick (the visible growth rate). */
     buildBudget: 4,
     /** How often growth is re-seeded from the built-up fringe once it stalls. */
@@ -198,28 +218,35 @@ export const CONFIG = {
     /** How often, and how widely, new streets are cut into untouched pockets. */
     sproutEvery: 12,
     sproutBudget: 3,
+    /** A pocket must be wide enough for a street plus a row of lots either side
+     *  before cutting one into it; otherwise the new road has no depth behind
+     *  its kerbs and its frontage can never develop. */
+    sproutMinClearance: 35,
     maxProposals: 120,
     /** Futile packing passes before a strip is left alone until the next level. */
-    maxPackAttempts: 4,
+    maxPackAttempts: 6,
     rezoneEvery: 150,
-    densifyEvery: 9,
-    densifyBudget: 2,
+    densifyEvery: 8,
+    densifyBudget: 3,
     /** Blocks re-scored per rebuild; the rest keep their previous value. */
-    blockScoreBudget: 48,
+    blockScoreBudget: 22,
     /** Coverage is an O(area) sweep, so it is sampled rarely. */
     coverageEvery: 240,
     redevelopEvery: 14,
+    /** Rebuilding shallow lots deeper: frequent, because it never costs frontage. */
+    deepenEvery: 4,
+    deepenBudget: 14,
     redevelopBudget: 3,
     /** A building may not be demolished before it has stood this long. */
     minBuildingAge: 90,
-    maxBuildings: 7000,
+    maxBuildings: 25000,
   },
 
   densify: {
     /** Free interior area below which cutting an alley is not worth it. */
     minInteriorArea: 900,
     /** How far from any road or building counts as "deep" interior. */
-    deepThreshold: 12,
+    deepThreshold: 20,
     minBlockArea: 2500,
     cooldown: 45,
     maxFailures: 5,
@@ -231,6 +258,8 @@ export const CONFIG = {
   redevelop: {
     coreFraction: 0.5,
     maxRunLength: 4,
+    /** Strips inspected per redevelopment or deepening pass. */
+    scanStrips: 220,
     /** Widening a road may not displace more buildings than this. */
     maxUpgradeVictims: 6,
     upgradeThreshold: { lane: 14, street: 34, avenue: Infinity } as Record<RoadClassId, number>,

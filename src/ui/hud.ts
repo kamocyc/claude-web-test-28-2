@@ -101,6 +101,9 @@ export class Hud {
     this.checkOut = el('p', { class: 'note' }, '');
     checkSec.appendChild(this.checkOut);
     checkSec.appendChild(
+      el('p', { class: 'note' }, '充填率 = 道路から1区画分(26m)以内の土地のうち、建物か道路が占める割合'),
+    );
+    checkSec.appendChild(
       el('p', { class: 'note' }, 'ドラッグでパン / ホイールでズーム'),
     );
     root.appendChild(checkSec);

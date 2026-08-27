@@ -1,4 +1,4 @@
-import { CONFIG, MODULE, ZONE_GAP, type Zone } from '../config';
+import { CONFIG, ZONE_GAP, type Zone } from '../config';
 import { rngFor, type Rng } from '../core/rng';
 import { obbCorners, type OBB } from '../core/geom';
 import { lineAngleDiff, type Vec2 } from '../core/vec';
@@ -60,6 +60,7 @@ export function placeBuilding(world: World, strip: LotStrip, along: number, type
 
   const b = world.addBuilding({
     typeId: type.id,
+    capacity: type.capacity,
     facing: Math.atan2(strip.normal.y, strip.normal.x),
     zone: type.zone,
     level: type.level,
@@ -121,8 +122,12 @@ function claimExisting(world: World, strip: LotStrip): void {
     const b = world.buildings.get(c.id);
     if (b === undefined) continue;
     if (b.stripId !== -1 && world.strips.has(b.stripId)) continue;
-    // Must face this strip: parallel to it, and its front edge on the baseline.
+    // Must face this strip: parallel to it, pointing the same way out of the
+    // street, and with its front edge on the baseline. Without the facing test a
+    // collinear edge across the block can claim a building that fronts the other
+    // way, and everything derived from its frontage is then back to front.
     if (lineAngleDiff(b.box.rot, strip.angle) > 0.06) continue;
+    if (Math.cos(b.facing) * strip.normal.x + Math.sin(b.facing) * strip.normal.y < 0.995) continue;
     const dx = b.box.cx - strip.a.x;
     const dy = b.box.cy - strip.a.y;
     const along = dx * Math.cos(strip.angle) + dy * Math.sin(strip.angle);
@@ -150,53 +155,115 @@ function claimExisting(world: World, strip: LotStrip): void {
  * validation and leave permanent holes. Asking the collision index directly
  * makes the two streets share the corner: whichever packs first takes it.
  */
-export function freeIntervals(
-  world: World,
-  strip: LotStrip,
-): { start: number; end: number; depth: number }[] {
+export interface FreeRun {
+  start: number;
+  end: number;
+  /** Best depth anywhere on the run. */
+  depth: number;
+  /** Depth sampled every `sampleStep` metres from `start`. */
+  depths: number[];
+  sampleStep: number;
+}
+
+export function freeIntervals(world: World, strip: LotStrip): FreeRun[] {
   const gap = ZONE_GAP[strip.zone];
   const from = strip.clearStart;
   const to = strip.length - strip.clearEnd;
-  const step = 2;
+  // One metre: the scan's step size is the width of the sliver left beside every
+  // corner building, and there is one of those at every junction in the town.
+  const step = 1;
   const trial = Math.max(CONFIG.lot.minDepth, MIN_DEPTH);
 
-  const out: { start: number; end: number; depth: number }[] = [];
+  const out: FreeRun[] = [];
   let runStart = -1;
-  let runDepth = Infinity;
+  let runDepth = 0;
+  let samples: number[] = [];
   const close = (end: number): void => {
     if (runStart < 0) return;
     if (end - runStart >= CONFIG.lot.minUsable) {
-      out.push({ start: runStart, end, depth: Math.min(runDepth, strip.maxDepth) });
+      out.push({
+        start: runStart,
+        end,
+        depth: Math.min(runDepth, CONFIG.lot.maxDepth),
+        depths: samples,
+        sampleStep: step,
+      });
     }
     runStart = -1;
-    runDepth = Infinity;
+    runDepth = 0;
+    samples = [];
   };
 
-  for (let t = from; t <= to; t += step) {
+  const blockedAt = (t: number, halfWidth: number): boolean => {
     const front = frontagePoint(strip, t);
     const probe: OBB = {
       cx: front.x + strip.normal.x * (trial / 2),
       cy: front.y + strip.normal.y * (trial / 2),
-      hw: step / 2,
+      hw: halfWidth,
       hh: trial / 2,
       rot: strip.angle,
     };
-    const blocked =
+    return (
       world.occ.collides(
         probe,
         OccMask.All,
         (o) => (o.kind === OccKind.Building ? gap / 2 : CONFIG.road.buildingClearance),
-      ) !== null;
+      ) !== null
+    );
+  };
+
+  /**
+   * Walk back from a free station to where the obstruction actually ends.
+   *
+   * The scan grid decides how close a building may sit to its neighbour around a
+   * corner, and there is a corner at every junction in the town — so rounding to
+   * the grid leaves a dead ribbon the length of every corner building. Bisecting
+   * to a decimetre costs a handful of probes and recovers all of it.
+   */
+  const refine = (free: number, blocked: number): number => {
+    let lo = blocked;
+    let hi = free;
+    for (let i = 0; i < 5 && Math.abs(hi - lo) > 0.1; i++) {
+      const mid = (lo + hi) / 2;
+      if (blockedAt(mid, 0.05)) lo = mid;
+      else hi = mid;
+    }
+    return hi;
+  };
+
+  for (let t = from; t <= to; t += step) {
+    const front = frontagePoint(strip, t);
+    const blocked = blockedAt(t, step);
     if (blocked) {
-      close(t - step / 2);
+      close(runStart < 0 ? t : refine(t - step, t));
     } else {
-      if (runStart < 0) runStart = t;
-      const d = probeDepth(world, front, strip.normal);
-      if (d < runDepth) runDepth = d;
+      if (runStart < 0) runStart = t === from ? from : refine(t, t - step);
+      // The run's headline depth is its best, not its worst: a single shallow
+      // metre used to cap an entire street of lots at the depth of its thinnest
+      // point. Each building measures the ground under itself instead, reading
+      // the profile recorded here rather than probing all over again.
+      const d = Math.min(probeDepth(world, front, strip.normal), CONFIG.lot.maxDepth);
+      samples.push(d);
+      if (d > runDepth) runDepth = d;
     }
   }
   close(to);
   return out.filter((r) => r.depth >= trial);
+}
+
+/**
+ * Depth available to a building of `width` starting at `at`, read from the depth
+ * profile the free-run scan already measured.
+ */
+function depthAt(run: FreeRun, at: number, width: number): number {
+  const i0 = Math.max(0, Math.floor((at - run.start) / run.sampleStep));
+  const i1 = Math.min(run.depths.length - 1, Math.ceil((at + width - run.start) / run.sampleStep));
+  let worst = Infinity;
+  for (let i = i0; i <= i1; i++) {
+    const d = run.depths[i];
+    if (d !== undefined && d < worst) worst = d;
+  }
+  return worst === Infinity ? 0 : worst;
 }
 
 /** The strip's own land use first, then any other whose catalog fits the depth. */
@@ -227,17 +294,25 @@ export function packStrip(world: World, stripId: number, budget = Infinity): num
   const gap = ZONE_GAP[strip.zone];
   let built = 0;
 
-  for (const run of freeIntervals(world, strip)) {
+  const runs = freeIntervals(world, strip);
+  strip.hasRoom = runs.length > 0;
+  for (const run of runs) {
     if (built >= budget) break;
     const zones = zonesForRun(strip, run.depth, world.town.level);
     if (zones.length === 0) continue;
     let cursor = run.start;
     let guard = 0;
-    while (cursor < run.end - CONFIG.lot.minFrontage && built < budget && guard++ < 64) {
+    while (cursor < run.end - CONFIG.lot.minFrontage && built < budget && guard++ < 160) {
       const remaining = run.end - cursor;
+      // Measure the ground right here, over a window the size of a typical lot.
+      const localDepth = depthAt(run, cursor, Math.min(remaining, 10));
+      if (localDepth < CONFIG.lot.minDepth) {
+        cursor += 1;
+        continue;
+      }
       let placed = false;
       for (const zone of zones) {
-        const slots = packFrontage(remaining, run.depth, zone, world.town.level, rng);
+        const slots = packFrontage(remaining, localDepth, zone, world.town.level, rng);
         if (slots.length === 0) continue;
         const s = slots[0];
         const along = cursor + s.at;
@@ -250,13 +325,17 @@ export function packStrip(world: World, stripId: number, budget = Infinity): num
           break;
         }
       }
-      // Nothing fitted here: shuffle one module along rather than abandoning the
-      // rest of the run.
-      if (!placed) cursor += MODULE;
+      // Nothing fitted here: shuffle along rather than abandoning the rest of
+      // the run. Frontages sit on the module grid but positions need not, so
+      // step by a metre and give the next offset a chance.
+      if (!placed) cursor += 1;
     }
   }
   strip.slots.sort((p, q) => p.at - q.at);
   strip.packedAtLevel = world.town.level;
+  // Only re-scan when something was actually built; otherwise the runs we just
+  // measured are still current, and scanning a frontage is not cheap.
+  if (built > 0) strip.hasRoom = freeIntervals(world, strip).length > 0;
   return built;
 }
 

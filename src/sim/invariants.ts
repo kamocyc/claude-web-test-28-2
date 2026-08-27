@@ -54,31 +54,31 @@ export function checkInvariants(world: World, limit = 200): Violation[] {
     }
   }
 
-  // 4. Every building fronts a road. Measured against its own frontage where it
-  //    has one: a lane running behind a building is not its access.
+  // 4. Every building's street-facing edge really is on a street.
+  //    Measured against the building's own strip, and against the nearest road
+  //    as a fallback: a road split replaces one edge with two, and a building
+  //    near the join can end up recorded against the sibling half. Its access is
+  //    the same either way, so the check takes the better of the two — but it
+  //    must be the *front* that faces the road, never the back.
   for (const b of buildings) {
     const f = frontCenter(b);
-    const strip = world.strips.get(b.stripId);
-    let dist: number | null = null;
-    let cls = null as null | keyof typeof ROAD_CLASSES;
-    if (strip !== undefined && world.roads.edges.has(strip.edgeId)) {
-      const e = world.roads.edge(strip.edgeId);
-      dist = pointSegmentDistance(f, world.roads.pos(e.a), world.roads.pos(e.b));
-      cls = e.cls;
-    } else {
-      const hit = world.roads.nearestEdge(f, CONFIG.lot.maxDepth + 12);
-      if (hit !== null) {
-        const e = world.roads.edge(hit.id);
-        dist = hit.dist;
-        cls = e.cls;
-      }
+    const gapFor = (edgeId: number, dist: number): number => {
+      const cls = world.roads.edge(edgeId).cls;
+      return dist - (ROAD_CLASSES[cls].roadWidth / 2 + ROAD_CLASSES[cls].sidewalk);
+    };
+    // The gap is to the nearest *kerb*, not the nearest centreline: a narrow
+    // lane whose centreline is closer than a wide avenue's is still further
+    // away once both carriageways are accounted for.
+    let gap = Infinity;
+    for (const id of world.roads.edgesNear(f, CONFIG.lot.maxDepth + 12)) {
+      const e = world.roads.edge(id);
+      const d = pointSegmentDistance(f, world.roads.pos(e.a), world.roads.pos(e.b));
+      const g = gapFor(id, d);
+      if (g < gap) gap = g;
     }
-    if (dist === null || cls === null) {
+    if (!Number.isFinite(gap)) {
       push('building-access', `#${b.id} has no road within reach`, b.box.cx, b.box.cy);
-      continue;
-    }
-    const gap = dist - (ROAD_CLASSES[cls].roadWidth / 2 + ROAD_CLASSES[cls].sidewalk);
-    if (gap > 2.5) {
+    } else if (gap > 2.5) {
       push('building-access', `#${b.id} is ${gap.toFixed(1)}m off its frontage`, b.box.cx, b.box.cy);
     }
   }

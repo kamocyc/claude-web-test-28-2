@@ -1,7 +1,8 @@
-import { CONFIG, ROAD_CLASSES, type RoadClassId } from '../config';
+import { CONFIG, ROAD_CLASSES, corridorHalfWidth, type RoadClassId } from '../config';
 import { rngFor, gaussian } from '../core/rng';
 import { obbExpand, obbFromSegment, obbOverlap, segmentSegmentDistance } from '../core/geom';
 import { demolish } from '../buildings/place';
+import { probeDepth, sideNormal } from '../buildings/frontage';
 import { fromAngle, lineAngleDiff, clamp, type Vec2 } from '../core/vec';
 import { OccMask } from '../world/occupancy';
 import type { RoadProposal, World } from '../world/world';
@@ -101,6 +102,7 @@ const RETRYABLE = new Set([
   'no-landing',
   'bridge-approach-grade',
   'truncated-illegal',
+  'serves-no-lots',
   'corner-snap-illegal',
 ]);
 
@@ -267,6 +269,14 @@ function localConstraints(world: World, p: RoadProposal): Outcome {
   // 5. Degeneracy guards.
   const L = Math.hypot(P.x - aPos.x, P.y - aPos.y);
   if (L < cfg.minSegLength) return reject('too-short');
+  // The junction angle at the *starting* node has to hold whether or not the far
+  // end snapped to anything. The snapping branches each checked it and the plain
+  // "new node" case did not, which was harmless while every proposal left at a
+  // right angle, and stopped being harmless the moment infill proposals started
+  // aiming at arbitrary headings.
+  if (roads.minAngleIfAdded(p.from, Math.atan2(P.y - aPos.y, P.x - aPos.x)) < CONFIG.road.minJunctionAngle) {
+    return reject('junction-angle');
+  }
   if (
     roads.nearestNode(P, CONFIG.road.minNodeSpacing, (id) => id === p.from || id === snapNode) !== null
   ) {
@@ -276,6 +286,13 @@ function localConstraints(world: World, p: RoadProposal): Outcome {
   // 6. Never run alongside an existing road without meeting it: that is what
   //    produces unusable sliver blocks.
   if (runsAlongside(world, aPos, P, p.cls, incidentToA, snapNode)) return reject('parallel-too-close');
+
+  // 6b. A road nobody can build along is pure waste: it adds paved area, adds
+  //     frontage that will never develop, and squeezes the block it cut into.
+  //     Require somewhere to put lots before committing to the tarmac — except
+  //     for a bridge, whose whole purpose is to reach the far bank, and which
+  //     never carries frontage in the first place.
+  if (bridge === null && !servesLots(world, aPos, P, p.cls)) return reject('serves-no-lots');
 
   // 7. Buildings in the way.
   //
@@ -291,7 +308,7 @@ function localConstraints(world: World, p: RoadProposal): Outcome {
   }
   if (victims.length > 0) {
     const closesLoop = snapNode !== null || splitEdge !== null;
-    const rebuilds = closesLoop || p.kind === 'spine' || p.kind === 'cul';
+    const rebuilds = closesLoop || p.infill === true;
     if (!rebuilds || world.town.level < 2) return reject('blocked-by-building');
     if (victims.length > CONFIG.road.maxVictims) return reject('blocked-by-building');
     for (const id of victims) {
@@ -312,6 +329,31 @@ function segmentLegal(world: World, a: Vec2, aZ: number, b: Vec2, bZ: number, cl
   if (prof.maxCut > CONFIG.terrain.maxRoadCutFill) return false;
   const res = evaluateCrossing(world, a, aZ, b, cls);
   return res.kind === 'dry';
+}
+
+/**
+ * Would a road here actually have somewhere to put buildings?
+ *
+ * Sampling the depth behind both kerbs is a far more direct test than any
+ * spacing rule: it accounts for the buildings already standing, the water, the
+ * slope and the block geometry all at once.
+ */
+function servesLots(world: World, a: Vec2, b: Vec2, cls: RoadClassId): boolean {
+  const len = Math.hypot(b.x - a.x, b.y - a.y);
+  if (len < 1e-6) return false;
+  const dir = { x: (b.x - a.x) / len, y: (b.y - a.y) / len };
+  const off = corridorHalfWidth(cls) + CONFIG.road.buildingClearance;
+  for (const side of [-1, 1] as const) {
+    const n = sideNormal(dir, side);
+    let good = 0;
+    for (const f of [0.3, 0.5, 0.7]) {
+      const at = { x: a.x + dir.x * len * f, y: a.y + dir.y * len * f };
+      const front = { x: at.x + n.x * off, y: at.y + n.y * off };
+      if (probeDepth(world, front, n) >= CONFIG.lot.goodDepth) good++;
+    }
+    if (good >= 2) return true;
+  }
+  return false;
 }
 
 function runsAlongside(
@@ -482,8 +524,10 @@ export function seedSprouts(world: World): void {
           bestT = frac;
         }
       }
-      // Only worth a street if the land behind is genuinely wide open.
-      if (bestClear < CONFIG.densify.deepThreshold * 1.6) continue;
+      // Only worth a street if the pocket can hold the road and lots either
+      // side of it. Anything tighter is better served by deepening the lots on
+      // the roads that already border it.
+      if (bestClear < CONFIG.sim.sproutMinClearance) continue;
 
       const at = { x: a.x + dir.x * e.length * bestT, y: a.y + dir.y * e.length * bestT };
       const near = roads.nearestNode(at, CONFIG.road.minNodeSpacing * 1.4);
@@ -564,9 +608,9 @@ export function seedConnections(world: World): void {
       length: bestDist + 6,
       cls: 'street',
       generation: 0,
-      // 'spine' keeps the exact heading and permits the budgeted demolition a
-      // junction into a built-up street needs.
+      // The exact heading matters: this is aimed at a specific road.
       kind: 'spine',
+      infill: true,
       attempts: 0,
     });
   }

@@ -1,10 +1,10 @@
 import { CONFIG, MODULE, ROAD_CLASSES, corridorHalfWidth } from '../config';
 import { rngFor } from '../core/rng';
 import { obbExpand, obbFromSegment, obbOverlap, type OBB } from '../core/geom';
-import { typesFor, typeById, type BuildingType } from '../buildings/catalog';
+import { typesFor, typeById, sameFrontageDeeper, type BuildingType } from '../buildings/catalog';
 import { demolish, placeBuilding, slotBox, validatePlacement } from '../buildings/place';
-import { OccKind, OccMask } from '../world/occupancy';
-import type { World } from '../world/world';
+import { OccKind, OccMask, type Occupant } from '../world/occupancy';
+import type { LotStrip, World } from '../world/world';
 
 interface RunCandidate {
   stripId: number;
@@ -28,8 +28,9 @@ function findRuns(world: World, budget: number): RunCandidate[] {
   const out: RunCandidate[] = [];
   const t = world.town;
   const coreR = t.radius * CONFIG.redevelop.coreFraction;
-
-  for (const strip of world.strips.values()) {
+  // Scanning every strip is O(town) per pass, and only a handful of candidates
+  // are used; sample instead.
+  for (const strip of sampleStrips(world, 'runs', CONFIG.redevelop.scanStrips)) {
     if (strip.buildings.length === 0) continue;
     const mid = { x: (strip.a.x + strip.b.x) / 2, y: (strip.a.y + strip.b.y) / 2 };
     const distToCore = Math.hypot(mid.x - t.center.x, mid.y - t.center.y);
@@ -174,6 +175,63 @@ function maybeUpgradeRoad(world: World, edgeId: number): boolean {
   return true;
 }
 
+/**
+ * Rebuild shallow buildings deeper.
+ *
+ * When a frontage is first packed, the block behind it is usually still open,
+ * so the lot has to leave room for the frontage on the far side and the
+ * building only takes half the depth. Once the block has settled, the land
+ * actually available is known — and it is the single largest pool of unused
+ * land in the town. Frontage is unchanged, so the street wall is undisturbed.
+ */
+function deepenBuildings(world: World, budget: number): number {
+  let done = 0;
+  for (const strip of sampleStrips(world, 'deepen', CONFIG.redevelop.scanStrips)) {
+    if (done >= budget) break;
+    for (const id of strip.buildings.slice()) {
+      if (done >= budget) break;
+      const b = world.buildings.get(id);
+      if (b === undefined) continue;
+      if (world.tick - b.createdTick < CONFIG.sim.minBuildingAge) continue;
+      const type = typeById(b.typeId);
+      const deeper = sameFrontageDeeper(type, world.town.level);
+      if (deeper.length === 0) continue;
+      const ignore = (o: Occupant): boolean => o.kind === OccKind.Building && o.id === id;
+      for (const alt of deeper.slice(0, 4)) {
+        const box = slotBox(strip, b.along, alt);
+        if (!validatePlacement(world, box, ignore)) continue;
+        const along = b.along;
+        demolish(world, id);
+        const made = placeBuilding(world, strip, along, alt);
+        strip.slots.push({ at: along, frontage: alt.frontage, buildingId: made.id });
+        strip.slots.sort((p, q) => p.at - q.at);
+        done++;
+        break;
+      }
+    }
+  }
+  return done;
+}
+
+/** A bounded random sample of strips, drawn deterministically. */
+function sampleStrips(world: World, kind: string, count: number): LotStrip[] {
+  const ids = [...world.strips.keys()];
+  if (ids.length <= count) {
+    return ids.map((id) => world.strips.get(id) as LotStrip);
+  }
+  const rng = rngFor(world.seed, kind, world.tick);
+  const out: LotStrip[] = [];
+  const seen = new Set<number>();
+  for (let i = 0; i < count * 2 && out.length < count; i++) {
+    const k = rng.int(0, ids.length - 1);
+    if (seen.has(k)) continue;
+    seen.add(k);
+    const s = world.strips.get(ids[k]);
+    if (s !== undefined) out.push(s);
+  }
+  return out;
+}
+
 /** One redevelopment pass: some buildings grow, occasionally a street widens. */
 export function runRedevelopment(world: World): void {
   if (world.town.level < 2) return;
@@ -191,4 +249,9 @@ export function runRedevelopment(world: World): void {
   for (const c of findRuns(world, CONFIG.sim.redevelopBudget)) {
     applyRun(world, c);
   }
+}
+
+/** Deepening runs on its own, faster cadence: it is pure gain, never churn. */
+export function runDeepening(world: World): void {
+  deepenBuildings(world, CONFIG.sim.deepenBudget);
 }

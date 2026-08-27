@@ -1,6 +1,6 @@
 import { MODULE, ZONE_GAP, type Zone } from '../config';
 import type { Rng } from '../core/rng';
-import { typesFor, type BuildingType } from './catalog';
+import { bestByWidth, type BuildingType } from './catalog';
 
 export interface PackedSlot {
   type: BuildingType;
@@ -33,7 +33,7 @@ export function packFrontage(
   rng: Rng,
 ): PackedSlot[] {
   const gap = ZONE_GAP[zone];
-  const items = typesFor(zone, townLevel).filter((t) => t.depth <= maxDepth);
+  const items = bestByWidth(zone, townLevel, maxDepth);
   if (items.length === 0 || usable <= 0) return [];
 
   // The last building needs no trailing gap, so lend one to the budget.
@@ -81,18 +81,15 @@ export function packFrontage(
   // barracks; total frontage is unchanged so the packing stays exact.
   rng.shuffle(seq);
 
-  let used = 0;
-  for (const t of seq) used += t.frontage;
-  used += gap * (seq.length - 1);
-  const leftover = Math.max(0, usable - used);
-  // Spread whatever is left over every joint rather than dumping it at one end.
-  const extra = leftover / (seq.length + 1);
-
+  // Butt the buildings up against each other and leave the remainder in one
+  // piece at the end. The caller places greedily and re-plans what is left, so a
+  // single run of spare frontage can still be filled by a smaller type — whereas
+  // the same slack spread over every joint becomes gaps nothing can ever use.
   const out: PackedSlot[] = [];
-  let cursor = extra;
+  let cursor = 0;
   for (const t of seq) {
     out.push({ type: t, at: cursor });
-    cursor += t.frontage + gap + extra;
+    cursor += t.frontage + gap;
   }
   return out;
 }
